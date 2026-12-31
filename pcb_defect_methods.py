@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""
+Classical image-processing experiments for PCB defect candidate detection.
+
+Input datasets:
+  dependent:   dataset/dependent/imagesLightDependent/images/test
+  independent: dataset/independent/PCBData (recursive; e.g. group12100/12100/*.jpg)
+
+Outputs:
+  results/dependent/<method>/
+  results/independent/<method>/
+  results/<dataset>/summary.csv
+
+Install:
+  pip install opencv-python numpy pandas
+
+Run:
+  python pcb_defect_methods.py
+
+These methods generate candidate regions/features, not ground-truth defect
+classifications. Tune the parameters for the camera, board design and image set.
+"""
+
+from pathlib import Path
+import csv
+import re
+
+import cv2
+import numpy as np
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+DEPENDENT_DIR = Path("dataset/dependent/imagesLightDependent/images/test")
+INDEPENDENT_DIR = Path("dataset/independent/PCBData")
+RESULTS_DIR = Path("results")
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg"}
+
+# Ignore tiny connected components when reporting segmentation candidates.
+MIN_COMPONENT_AREA = 12
+
+# Morphological kernel size. An odd value is recommended.
+MORPH_KERNEL_SIZE = 3
+
+# Set to True to also save intermediate masks (can create many files).
+SAVE_INTERMEDIATE_MASKS = True
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def safe_stem(path: Path, root: Path) -> str:
+    """Create a unique, readable output name from a relative image path."""
+    relative = path.relative_to(root).with_suffix("")
+    name = "__".join(relative.parts)
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)
+    return name[:180]
+
+
+def read_image(path: Path):
+    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if image is None:
+        print(f"[WARN] Could not read: {path}")
+    return image
+
+
+def write_image(path: Path, image):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if image is not None:
+        cv2.imwrite(str(path), image)
+
+
+def normalize_u8(image):
+    return cv2.normalize(image, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+
+
+def illumination_normalize(gray):
+    """
+    Reduce slow illumination variation using a large-scale background estimate.
+    This is especially useful for the light-dependent RGB dataset.
+    """
+    sigma = max(15, int(min(gray.shape[:2]) / 12))
+    background = cv2.GaussianBlur(gray, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    corrected = cv2.divide(gray, np.maximum(background, 1), scale=128)
+    return normalize_u8(corrected)
+
+
+def save_components(mask, overlay, output_dir, stem, method):
+    """Save mask and overlay; return number and total area of candidate regions."""
+    count, labels, stats, centroids = cv2.connectedComponentsWithStats(
+        (mask > 0).astype(np.uint8), connectivity=8
+    )
+
+    filtered = np.zeros_like(mask)
+    kept = 0
+    total_area = 0
+    for label in range(1, count):
+        x, y, w, h, area = stats[label]
+        if area >= MIN_COMPONENT_AREA:
+            filtered[labels == label] = 255
+            kept += 1
+            total_area += int(area)
+            cv2.rectangle(overlay, (x, y), (x + w, y + h), (0, 0, 255), 2)
+
+    if SAVE_INTERMEDIATE_MASKS:
+        write_image(output_dir / f"{stem}_{method}_mask.png", filtered)
+    write_image(output_dir / f"{stem}_{method}_overlay.jpg", overlay)
+    return kept, total_area
+
+
+# ---------------------------------------------------------------------------
+# Feature detectors
+# ---------------------------------------------------------------------------
+
+def run_harris(gray, color, output_dir, stem):
+    response = cv2.cornerHarris(np.float32(gray), blockSize=2, ksize=3, k=0.04)
+    response = cv2.dilate(response, None)
+    threshold = 0.01 * response.max() if response.max() > 0 else 0
+    ys, xs = np.where(response > threshold)
+
+    vis = color.copy()
+    for x, y in zip(xs, ys):
+        cv2.circle(vis, (int(x), int(y)), 2, (0, 0, 255), -1)
+
+    write_image(output_dir / f"{stem}_harris.jpg", vis)
+    return {"harris_points": int(len(xs))}
+
+
+def run_sift(gray, color, output_dir, stem):
+    if hasattr(cv2, "SIFT_create"):
+        sift = cv2.SIFT_create()
+        keypoints = sift.detect(gray, None)
+        vis = cv2.drawKeypoints(
+            color, keypoints, None, flags=cv2.DRAW_MATCHES_FLAGS_DRAW_RICH_KEYPOINTS
+        )
+        write_image(output_dir / f"{stem}_sift.jpg", vis)
+        return {"sift_keypoints": int(len(keypoints))}
+
+    # SIFT is not present in some older/minimal OpenCV builds.
+    write_image(output_dir / f"{stem}_sift_unavailable.txt", np.zeros((1, 1), np.uint8))
+    print("[WARN] SIFT unavailable in this OpenCV build; install a recent opencv-python.")
+    return {"sift_keypoints": ""}
+
+
+# ---------------------------------------------------------------------------
+# Segmentation methods
+# ---------------------------------------------------------------------------
+
+def run_thresholding(gray, color, output_dir, stem):
+    # Global Otsu threshold.
+    _, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+
+    # Adaptive threshold can handle local brightness changes.
+    block = max(3, min(51, (min(gray.shape[:2]) // 8) | 1))
+    if block % 2 == 0:
+        block += 1
+    if block >= min(gray.shape[:2]):
+        block = max(3, (min(gray.shape[:2]) - 1) | 1)
+    adaptive = cv2.adaptiveThreshold(
+        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY, block, 3
+    )
+
+    rows = []
+    for name, mask in (("otsu", otsu), ("adaptive", adaptive)):
+        overlay = color.copy()
+        n, area = save_components(
+            mask, overlay, output_dir, stem, f"threshold_{name}"
+        )
+        rows.append((name, n, area))
+    return rows
+
+
+def run_morphology(gray, color, output_dir, stem):
+    # Start from Otsu segmentation, then compare common morphology operations.
+    _, base = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    k = cv2.getStructuringElement(
+        cv2.MORPH_RECT, (MORPH_KERNEL_SIZE, MORPH_KERNEL_SIZE)
+    )
+
+    operations = {
+        "opening": cv2.morphologyEx(base, cv2.MORPH_OPEN, k),
+        "closing": cv2.morphologyEx(base, cv2.MORPH_CLOSE, k),
+        "gradient": cv2.morphologyEx(base, cv2.MORPH_GRADIENT, k),
+        "tophat": cv2.morphologyEx(base, cv2.MORPH_TOPHAT, k),
+        "blackhat": cv2.morphologyEx(base, cv2.MORPH_BLACKHAT, k),
+    }
+
+    results = []
+    for name, mask in operations.items():
+        overlay = color.copy()
+        n, area = save_components(mask, overlay, output_dir, stem, f"morph_{name}")
+        results.append((name, n, area))
+    return results
+
+
+def run_histogram_segmentation(gray, color, output_dir, stem):
+    """
+    Histogram-based segmentation: Otsu's threshold is selected from the
+    grayscale intensity histogram. Also save the histogram for inspection.
+    """
+    hist = cv2.calcHist([gray], [0], None, [256], [0, 256]).flatten()
+    hist_img = np.zeros((220, 512, 3), dtype=np.uint8)
+    cv2.normalize(hist, hist, 0, 200, cv2.NORM_MINMAX)
+    for x in range(256):
+        y = int(hist[x])
+        cv2.line(hist_img, (2 * x, 210), (2 * x, 210 - y), (220, 220, 220), 1)
+    write_image(output_dir / f"{stem}_histogram.png", hist_img)
+
+    threshold_value, mask = cv2.threshold(
+        gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+    )
+    overlay = color.copy()
+    n, area = save_components(
+        mask, overlay, output_dir, stem, "histogram_otsu"
+    )
+    return {"histogram_otsu_threshold": float(threshold_value),
+            "histogram_regions": n, "histogram_candidate_area": area}
+
+
+def run_color_histogram_segmentation(color, output_dir, stem):
+    """
+    For RGB images, segment HSV saturation and value channels independently.
+    These are exploratory outputs: printed copper, solder mask and lighting
+    can make either channel useful or misleading depending on the board.
+    """
+    hsv = cv2.cvtColor(color, cv2.COLOR_BGR2HSV)
+    rows = []
+    for channel_name, channel in (("saturation", hsv[:, :, 1]),
+                                  ("value", hsv[:, :, 2])):
+        _, mask = cv2.threshold(
+            channel, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+        )
+        overlay = color.copy()
+        n, area = save_components(
+            mask, overlay, output_dir, stem, f"color_{channel_name}"
+        )
+        rows.append((channel_name, n, area))
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Dataset processing
+# ---------------------------------------------------------------------------
+
+def collect_images(root: Path):
+    if not root.exists():
+        print(f"[WARN] Dataset directory does not exist: {root.resolve()}")
+        return []
+    return sorted(
+        p for p in root.rglob("*")
+        if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+    )
+
+
+def process_dataset(dataset_name: str, root: Path, light_dependent: bool):
+    image_paths = collect_images(root)[:50]
+    print(f"\n[{dataset_name}] Found {len(image_paths)} JPG image(s) in {root}")
+
+    dataset_out = RESULTS_DIR / dataset_name
+    method_dirs = {
+        name: dataset_out / name for name in (
+            "harris", "sift", "thresholding", "morphology", "histogram"
+        )
+    }
+    for directory in method_dirs.values():
+        directory.mkdir(parents=True, exist_ok=True)
+
+    summary_rows = []
+
+    for index, path in enumerate(image_paths, start=1):
+        image = read_image(path)
+        if image is None:
+            continue
+
+        stem = safe_stem(path, root)
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+
+        # The dependent set has varying lighting; create a corrected grayscale
+        # image for the main processing pipeline and preserve original images.
+        processing_gray = illumination_normalize(gray) if light_dependent else gray
+
+        print(f"  [{index}/{len(image_paths)}] {path.name}")
+
+        row = {
+            "image": str(path.relative_to(root)),
+            "width": int(image.shape[1]),
+            "height": int(image.shape[0]),
+            "illumination_normalization": bool(light_dependent),
+        }
+
+        row.update(run_harris(processing_gray, image, method_dirs["harris"], stem))
+        row.update(run_sift(processing_gray, image, method_dirs["sift"], stem))
+
+        threshold_results = run_thresholding(
+            processing_gray, image, method_dirs["thresholding"], stem
+        )
+        for name, n, area in threshold_results:
+            row[f"threshold_{name}_regions"] = n
+            row[f"threshold_{name}_area"] = area
+
+        morphology_results = run_morphology(
+            processing_gray, image, method_dirs["morphology"], stem
+        )
+        for name, n, area in morphology_results:
+            row[f"morph_{name}_regions"] = n
+            row[f"morph_{name}_area"] = area
+
+        row.update(run_histogram_segmentation(
+            processing_gray, image, method_dirs["histogram"], stem
+        ))
+
+        if light_dependent:
+            color_results = run_color_histogram_segmentation(
+                image, method_dirs["histogram"], stem
+            )
+            for name, n, area in color_results:
+                row[f"color_{name}_regions"] = n
+                row[f"color_{name}_area"] = area
+
+        summary_rows.append(row)
+
+    summary_path = dataset_out / "summary.csv"
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    if summary_rows:
+        fieldnames = list(dict.fromkeys(
+            key for row in summary_rows for key in row.keys()
+        ))
+        with summary_path.open("w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(summary_rows)
+    print(f"[{dataset_name}] Results saved to: {dataset_out.resolve()}")
+
+
+def main():
+    process_dataset("dependent", DEPENDENT_DIR, light_dependent=True)
+    process_dataset("independent", INDEPENDENT_DIR, light_dependent=False)
+    print("\nFinished. Check the separate results/dependent and results/independent folders.")
+
+
+if __name__ == "__main__":
+    main()
