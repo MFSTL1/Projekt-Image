@@ -49,7 +49,7 @@ MIN_COMPONENT_AREA = 12
 MORPH_KERNEL_SIZE = 3
 
 # Set to True to also save intermediate masks (can create many files).
-SAVE_INTERMEDIATE_MASKS = True
+SAVE_INTERMEDIATE_MASKS = False
 
 
 # ---------------------------------------------------------------------------
@@ -104,31 +104,54 @@ def illumination_normalize(gray):
 
 
 def save_components(mask, overlay, output_dir, stem, method):
-    """Save mask and overlay; return number and total area of candidate regions."""
+
     count, labels, stats, centroids = cv2.connectedComponentsWithStats(
-        (mask > 0).astype(np.uint8), connectivity=8
+        (mask > 0).astype(np.uint8),
+        connectivity=8
     )
 
     filtered = np.zeros_like(mask)
+
     kept = 0
     total_area = 0
+
     for label in range(1, count):
+
         x, y, w, h, area = stats[label]
+
         if area >= MIN_COMPONENT_AREA:
+
             filtered[labels == label] = 255
+
             kept += 1
             total_area += int(area)
-            cv2.rectangle(overlay, (x, y), (x + w, y + h), (0, 0, 255), 2)
 
+            # Draw rectangles only on the optional visualization
+            cv2.rectangle(
+                overlay,
+                (x, y),
+                (x + w, y + h),
+                (0, 0, 255),
+                2
+            )
+
+    # Always save the filtered binary segmentation
+    write_image(
+        output_dir / f"{stem}_{method}_mask.png",
+        filtered
+    )
+
+    # Save rectangle visualization only when requested
     if SAVE_INTERMEDIATE_MASKS:
-        write_image(output_dir / f"{stem}_{method}_mask.png", filtered)
-    write_image(output_dir / f"{stem}_{method}_overlay.jpg", overlay)
+        write_image(
+            output_dir / f"{stem}_{method}_overlay.jpg",
+            overlay
+        )
+
     return kept, total_area
 
 
-# ---------------------------------------------------------------------------
-# Feature detectors
-# ---------------------------------------------------------------------------
+#Searching for corners and key points of the image
 
 def run_harris(gray, color, output_dir, stem):
     response = cv2.cornerHarris(np.float32(gray), blockSize=2, ksize=3, k=0.04)
@@ -145,52 +168,135 @@ def run_harris(gray, color, output_dir, stem):
 
 
 def run_sift(gray, color, output_dir, stem):
+
     if hasattr(cv2, "SIFT_create"):
+
         sift = cv2.SIFT_create()
+
         keypoints = sift.detect(gray, None)
-        vis = cv2.drawKeypoints(
-            color, keypoints, None, flags=cv2.DRAW_MATCHES_FLAGS_DRAW_RICH_KEYPOINTS
-        )
-        return {"sift_keypoints": int(len(keypoints))}
 
-    # SIFT is not present in some older/minimal OpenCV builds.
-    write_image(output_dir / f"{stem}_sift_unavailable.txt", np.zeros((1, 1), np.uint8))
-    print("[WARN] SIFT unavailable in this OpenCV build; install a recent opencv-python.")
-    return {"sift_keypoints": ""}
+        vis = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+        for kp in keypoints:
+            x, y = map(int, kp.pt)
+            cv2.circle(vis, (x, y), 2, (0, 255, 0), -1)
+
+        write_image(output_dir / f"{stem}_sift.png", vis)
+
+        return {
+            "sift_keypoints": int(len(keypoints))
+        }
+
+    print("[WARN] SIFT unavailable in this OpenCV build.")
+
+    return {
+        "sift_keypoints": ""
+    }
 
 
-# ---------------------------------------------------------------------------
-# Segmentation methods
-# ---------------------------------------------------------------------------
+#image segmentation by thresholding with Otsu algorithm
 
-def run_thresholding(gray, color, output_dir, stem):
-    # Global Otsu threshold.
-    _, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+def run_thresholding_and_histogram(
+    gray, color, output_dir, histogram_dir, stem
+):
 
-    # Adaptive threshold can handle local brightness changes.
-    block = max(3, min(51, (min(gray.shape[:2]) // 8) | 1))
-    if block % 2 == 0:
-        block += 1
-    if block >= min(gray.shape[:2]):
-        block = max(3, (min(gray.shape[:2]) - 1) | 1)
-    adaptive = cv2.adaptiveThreshold(
-        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-        cv2.THRESH_BINARY, block, 3
+    results = {}
+
+    # ------------------------------------------------
+    # 1. Histogram calculation
+    # ------------------------------------------------
+
+    hist = cv2.calcHist(
+        [gray], [0], None, [256], [0, 256]
+    ).flatten()
+
+    hist_img = np.zeros((220, 512, 3), dtype=np.uint8)
+
+    normalized_hist = cv2.normalize(
+        hist, None, 0, 200, cv2.NORM_MINMAX
     )
 
-    rows = []
-    for name, mask in (("otsu", otsu), ("adaptive", adaptive)):
-        overlay = color.copy()
-        n, area = save_components(
-            mask, overlay, output_dir, stem, f"threshold_{name}"
+    for x in range(256):
+
+        y = int(normalized_hist[x])
+
+        cv2.line(
+            hist_img,
+            (2 * x, 210),
+            (2 * x, 210 - y),
+            (220, 220, 220),
+            1
         )
-        rows.append((name, n, area))
-    return rows
+
+    write_image(
+    histogram_dir / f"{stem}_grayscale_histogram.png",
+    hist_img
+    )
+
+    # ------------------------------------------------
+    # 2. Otsu thresholding
+    # ------------------------------------------------
+
+    otsu_value, otsu_mask = cv2.threshold(
+        gray,
+        0,
+        255,
+        cv2.THRESH_BINARY + cv2.THRESH_OTSU
+    )
+
+    overlay = color.copy()
+
+    n, area = save_components(
+        otsu_mask,
+        overlay,
+        output_dir,
+        stem,
+        "otsu"
+    )
+
+    results["otsu_threshold"] = float(otsu_value)
+    results["otsu_regions"] = n
+    results["otsu_area"] = area
+
+    # ------------------------------------------------
+    # 3. Adaptive thresholding
+    # ------------------------------------------------
+
+    block = max(
+        3,
+        min(51, (min(gray.shape[:2]) // 8) | 1)
+    )
+
+    if block >= min(gray.shape[:2]):
+        block = max(3, (min(gray.shape[:2]) - 1) | 1)
+
+    adaptive_mask = cv2.adaptiveThreshold(
+        gray,
+        255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY,
+        block,
+        3
+    )
+
+    overlay = color.copy()
+
+    n, area = save_components(
+        adaptive_mask,
+        overlay,
+        output_dir,
+        stem,
+        "adaptive"
+    )
+
+    results["adaptive_regions"] = n
+    results["adaptive_area"] = area
+
+    return results
 
 
 def run_morphology(gray, color, output_dir, stem):
 
-    # Initial binary segmentation using Otsu
     _, base = cv2.threshold(
         gray,
         0,
@@ -203,30 +309,23 @@ def run_morphology(gray, color, output_dir, stem):
         (MORPH_KERNEL_SIZE, MORPH_KERNEL_SIZE)
     )
 
-    # 1. Opening
+    # Morphological transformations
+
     opening = cv2.morphologyEx(
-        base,
-        cv2.MORPH_OPEN,
-        kernel
+        base, cv2.MORPH_OPEN, kernel
     )
 
-    # 2. Closing
     closing = cv2.morphologyEx(
-        base,
-        cv2.MORPH_CLOSE,
-        kernel
+        base, cv2.MORPH_CLOSE, kernel
     )
 
-    # 3. Boundary extraction (inner boundary)
     eroded = cv2.erode(base, kernel)
     boundary = cv2.subtract(base, eroded)
 
-    # 4. Fill empty regions (enclosed holes)
     filled = binary_fill_holes(
         base > 0
     ).astype(np.uint8) * 255
 
-    # 5. Medial Axis Transformation
     skeleton = medial_axis(
         base > 0
     ).astype(np.uint8) * 255
@@ -243,43 +342,37 @@ def run_morphology(gray, color, output_dir, stem):
 
     for name, mask in operations.items():
 
-        overlay = color.copy()
+        # 1. Save the actual morphological result
+        write_image(
+            output_dir / f"{stem}_morph_{name}.png",
+            mask
+        )
 
-        n, area = save_components(
-            mask,
-            overlay,
-            output_dir,
-            stem,
-            f"morph_{name}"
+        # 3. Calculate connected components for analysis
+        count, labels, stats, centroids = (
+            cv2.connectedComponentsWithStats(
+                (mask > 0).astype(np.uint8),
+                connectivity=8
+            )
+        )
+
+        valid_components = [
+            stats[i]
+            for i in range(1, count)
+            if stats[i, cv2.CC_STAT_AREA] >= MIN_COMPONENT_AREA
+        ]
+
+        n = len(valid_components)
+
+        area = sum(
+            int(component[cv2.CC_STAT_AREA])
+            for component in valid_components
         )
 
         results.append((name, n, area))
 
     return results
 
-
-def run_histogram_segmentation(gray, color, output_dir, stem):
-    """
-    Histogram-based segmentation: Otsu's threshold is selected from the
-    grayscale intensity histogram. Also save the histogram for inspection.
-    """
-    hist = cv2.calcHist([gray], [0], None, [256], [0, 256]).flatten()
-    hist_img = np.zeros((220, 512, 3), dtype=np.uint8)
-    cv2.normalize(hist, hist, 0, 200, cv2.NORM_MINMAX)
-    for x in range(256):
-        y = int(hist[x])
-        cv2.line(hist_img, (2 * x, 210), (2 * x, 210 - y), (220, 220, 220), 1)
-    write_image(output_dir / f"{stem}_histogram.png", hist_img)
-
-    threshold_value, mask = cv2.threshold(
-        gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
-    )
-    overlay = color.copy()
-    n, area = save_components(
-        mask, overlay, output_dir, stem, "histogram_otsu"
-    )
-    return {"histogram_otsu_threshold": float(threshold_value),
-            "histogram_regions": n, "histogram_candidate_area": area}
 
 
 def run_color_histogram_segmentation(color, output_dir, stem):
@@ -356,12 +449,14 @@ def process_dataset(dataset_name: str, root: Path, light_dependent: bool):
         row.update(run_harris(processing_gray, image, method_dirs["harris"], stem))
         row.update(run_sift(processing_gray, image, method_dirs["sift"], stem))
 
-        threshold_results = run_thresholding(
-            processing_gray, image, method_dirs["thresholding"], stem
+        threshold_results = run_thresholding_and_histogram(
+            processing_gray,
+            image,
+            method_dirs["thresholding"],
+            method_dirs["histogram"],
+            stem
         )
-        for name, n, area in threshold_results:
-            row[f"threshold_{name}_regions"] = n
-            row[f"threshold_{name}_area"] = area
+        row.update(threshold_results)
 
         morphology_results = run_morphology(
             processing_gray, image, method_dirs["morphology"], stem
@@ -370,9 +465,9 @@ def process_dataset(dataset_name: str, root: Path, light_dependent: bool):
             row[f"morph_{name}_regions"] = n
             row[f"morph_{name}_area"] = area
 
-        row.update(run_histogram_segmentation(
+        """ row.update(run_histogram_segmentation(
             processing_gray, image, method_dirs["histogram"], stem
-        ))
+        )) """
 
         if light_dependent:
             color_results = run_color_histogram_segmentation(
