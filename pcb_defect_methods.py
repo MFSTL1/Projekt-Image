@@ -91,6 +91,68 @@ def write_image(path: Path, image):
 def normalize_u8(image):
     return cv2.normalize(image, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
 
+def save_histogram(image, output_path, title, threshold=None):
+    """
+    Save a histogram of an 8-bit grayscale image.
+    Optionally mark a threshold with a red vertical line.
+    """
+
+    hist = cv2.calcHist(
+        [image], [0], None, [256], [0, 256]
+    ).flatten()
+
+    hist = cv2.normalize(
+        hist, None, 0, 200, cv2.NORM_MINMAX
+    )
+
+    hist_img = np.zeros((300, 512, 3), dtype=np.uint8)
+
+    # Draw histogram
+    for x in range(256):
+        y = int(hist[x])
+
+        cv2.line(
+            hist_img,
+            (2 * x, 260),
+            (2 * x, 260 - y),
+            (220, 220, 220),
+            1
+        )
+
+    # Mark threshold, if provided
+    if threshold is not None:
+        x = int(threshold * 2)
+
+        cv2.line(
+            hist_img,
+            (x, 45),
+            (x, 260),
+            (0, 0, 255),
+            2
+        )
+
+        cv2.putText(
+            hist_img,
+            f"Threshold: {threshold:.1f}",
+            (10, 25),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (0, 0, 255),
+            1
+        )
+
+    cv2.putText(
+        hist_img,
+        title,
+        (10, 290),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.5,
+        (255, 255, 255),
+        1
+    )
+
+    write_image(output_path, hist_img)
+
 
 def illumination_normalize(gray):
     """
@@ -196,42 +258,13 @@ def run_sift(gray, color, output_dir, stem):
 
 #image segmentation by thresholding with Otsu algorithm
 
-def run_thresholding_and_histogram(
-    gray, color, output_dir, histogram_dir, stem
+def run_thresholding(
+    gray, color, output_dir, stem
 ):
 
     results = {}
 
-    # ------------------------------------------------
-    # 1. Histogram calculation
-    # ------------------------------------------------
 
-    hist = cv2.calcHist(
-        [gray], [0], None, [256], [0, 256]
-    ).flatten()
-
-    hist_img = np.zeros((220, 512, 3), dtype=np.uint8)
-
-    normalized_hist = cv2.normalize(
-        hist, None, 0, 200, cv2.NORM_MINMAX
-    )
-
-    for x in range(256):
-
-        y = int(normalized_hist[x])
-
-        cv2.line(
-            hist_img,
-            (2 * x, 210),
-            (2 * x, 210 - y),
-            (220, 220, 220),
-            1
-        )
-
-    write_image(
-    histogram_dir / f"{stem}_grayscale_histogram.png",
-    hist_img
-    )
 
     # ------------------------------------------------
     # 2. Otsu thresholding
@@ -242,6 +275,13 @@ def run_thresholding_and_histogram(
         0,
         255,
         cv2.THRESH_BINARY + cv2.THRESH_OTSU
+    )
+
+    save_histogram(
+    gray,
+    output_dir / f"{stem}_otsu_histogram.png",
+    "Otsu threshold histogram",
+    threshold=otsu_value
     )
 
     overlay = color.copy()
@@ -270,6 +310,22 @@ def run_thresholding_and_histogram(
     if block >= min(gray.shape[:2]):
         block = max(3, (min(gray.shape[:2]) - 1) | 1)
 
+    # Calculate the local threshold values used by adaptive thresholding
+    local_thresholds = cv2.GaussianBlur(
+        gray,
+        (block, block),
+        0
+    ).astype(np.float32) - 3
+
+    local_thresholds = np.clip(
+        local_thresholds, 0, 255
+    ).astype(np.uint8)
+
+    save_histogram(
+        local_thresholds,
+        output_dir / f"{stem}_adaptive_histogram.png",
+        "Adaptive threshold - local threshold distribution"
+    )
     adaptive_mask = cv2.adaptiveThreshold(
         gray,
         255,
@@ -278,6 +334,7 @@ def run_thresholding_and_histogram(
         block,
         3
     )
+    
 
     overlay = color.copy()
 
@@ -375,27 +432,6 @@ def run_morphology(gray, color, output_dir, stem):
 
 
 
-def run_color_histogram_segmentation(color, output_dir, stem):
-    """
-    For RGB images, segment HSV saturation and value channels independently.
-    These are exploratory outputs: printed copper, solder mask and lighting
-    can make either channel useful or misleading depending on the board.
-    """
-    hsv = cv2.cvtColor(color, cv2.COLOR_BGR2HSV)
-    rows = []
-    for channel_name, channel in (("saturation", hsv[:, :, 1]),
-                                  ("value", hsv[:, :, 2])):
-        _, mask = cv2.threshold(
-            channel, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
-        )
-        overlay = color.copy()
-        n, area = save_components(
-            mask, overlay, output_dir, stem, f"color_{channel_name}"
-        )
-        rows.append((channel_name, n, area))
-    return rows
-
-
 # ---------------------------------------------------------------------------
 # Dataset processing
 # ---------------------------------------------------------------------------
@@ -410,14 +446,14 @@ def collect_images(root: Path):
     )
 
 
-def process_dataset(dataset_name: str, root: Path, light_dependent: bool):
-    image_paths = collect_images(root)[:50]
+def process_dataset(dataset_name: str, root: Path, light_dependent: bool, number_of_images: int):
+    image_paths = collect_images(root)[:number_of_images]
     print(f"\n[{dataset_name}] Found {len(image_paths)} JPG image(s) in {root}")
 
     dataset_out = RESULTS_DIR / dataset_name
     method_dirs = {
         name: dataset_out / name for name in (
-            "harris", "sift", "thresholding", "morphology", "histogram"
+            "harris", "sift", "thresholding", "morphology"
         )
     }
     for directory in method_dirs.values():
@@ -449,11 +485,10 @@ def process_dataset(dataset_name: str, root: Path, light_dependent: bool):
         row.update(run_harris(processing_gray, image, method_dirs["harris"], stem))
         row.update(run_sift(processing_gray, image, method_dirs["sift"], stem))
 
-        threshold_results = run_thresholding_and_histogram(
+        threshold_results = run_thresholding(
             processing_gray,
             image,
             method_dirs["thresholding"],
-            method_dirs["histogram"],
             stem
         )
         row.update(threshold_results)
@@ -465,17 +500,6 @@ def process_dataset(dataset_name: str, root: Path, light_dependent: bool):
             row[f"morph_{name}_regions"] = n
             row[f"morph_{name}_area"] = area
 
-        """ row.update(run_histogram_segmentation(
-            processing_gray, image, method_dirs["histogram"], stem
-        )) """
-
-        if light_dependent:
-            color_results = run_color_histogram_segmentation(
-                image, method_dirs["histogram"], stem
-            )
-            for name, n, area in color_results:
-                row[f"color_{name}_regions"] = n
-                row[f"color_{name}_area"] = area
 
         summary_rows.append(row)
 
@@ -493,8 +517,9 @@ def process_dataset(dataset_name: str, root: Path, light_dependent: bool):
 
 
 def main():
-    process_dataset("dependent", DEPENDENT_DIR, light_dependent=True)
-    process_dataset("independent", INDEPENDENT_DIR, light_dependent=False)
+    N_of_img = 30
+    process_dataset("dependent", DEPENDENT_DIR, light_dependent=True, number_of_images=N_of_img)
+    process_dataset("independent", INDEPENDENT_DIR, light_dependent=False, number_of_images=N_of_img)
     print("\nFinished. Check the separate results/dependent and results/independent folders.")
 
 
