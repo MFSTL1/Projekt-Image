@@ -22,6 +22,9 @@ classifications. Tune the parameters for the camera, board design and image set.
 """
 
 from pathlib import Path
+from PIL import Image
+from scipy.ndimage import binary_fill_holes
+from skimage.morphology import medial_axis
 import csv
 import re
 
@@ -62,16 +65,27 @@ def safe_stem(path: Path, root: Path) -> str:
 
 
 def read_image(path: Path):
-    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
-    if image is None:
-        print(f"[WARN] Could not read: {path}")
-    return image
+    try:
+        pil_image = Image.open(path).convert("RGB")
+        rgb_array = np.array(pil_image)
+        return cv2.cvtColor(rgb_array, cv2.COLOR_RGB2BGR)
+
+    except Exception as e:
+        print(f"[WARN] Could not read {path}: {e}")
+        return None
 
 
 def write_image(path: Path, image):
     path.parent.mkdir(parents=True, exist_ok=True)
-    if image is not None:
-        cv2.imwrite(str(path), image)
+
+    if image is None:
+        return
+
+    if len(image.shape) == 2:
+        Image.fromarray(image.astype(np.uint8)).save(path)
+    else:
+        rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        Image.fromarray(rgb_image).save(path)
 
 
 def normalize_u8(image):
@@ -137,7 +151,6 @@ def run_sift(gray, color, output_dir, stem):
         vis = cv2.drawKeypoints(
             color, keypoints, None, flags=cv2.DRAW_MATCHES_FLAGS_DRAW_RICH_KEYPOINTS
         )
-        write_image(output_dir / f"{stem}_sift.jpg", vis)
         return {"sift_keypoints": int(len(keypoints))}
 
     # SIFT is not present in some older/minimal OpenCV builds.
@@ -176,25 +189,72 @@ def run_thresholding(gray, color, output_dir, stem):
 
 
 def run_morphology(gray, color, output_dir, stem):
-    # Start from Otsu segmentation, then compare common morphology operations.
-    _, base = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    k = cv2.getStructuringElement(
-        cv2.MORPH_RECT, (MORPH_KERNEL_SIZE, MORPH_KERNEL_SIZE)
+
+    # Initial binary segmentation using Otsu
+    _, base = cv2.threshold(
+        gray,
+        0,
+        255,
+        cv2.THRESH_BINARY + cv2.THRESH_OTSU
     )
 
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_RECT,
+        (MORPH_KERNEL_SIZE, MORPH_KERNEL_SIZE)
+    )
+
+    # 1. Opening
+    opening = cv2.morphologyEx(
+        base,
+        cv2.MORPH_OPEN,
+        kernel
+    )
+
+    # 2. Closing
+    closing = cv2.morphologyEx(
+        base,
+        cv2.MORPH_CLOSE,
+        kernel
+    )
+
+    # 3. Boundary extraction (inner boundary)
+    eroded = cv2.erode(base, kernel)
+    boundary = cv2.subtract(base, eroded)
+
+    # 4. Fill empty regions (enclosed holes)
+    filled = binary_fill_holes(
+        base > 0
+    ).astype(np.uint8) * 255
+
+    # 5. Medial Axis Transformation
+    skeleton = medial_axis(
+        base > 0
+    ).astype(np.uint8) * 255
+
     operations = {
-        "opening": cv2.morphologyEx(base, cv2.MORPH_OPEN, k),
-        "closing": cv2.morphologyEx(base, cv2.MORPH_CLOSE, k),
-        "gradient": cv2.morphologyEx(base, cv2.MORPH_GRADIENT, k),
-        "tophat": cv2.morphologyEx(base, cv2.MORPH_TOPHAT, k),
-        "blackhat": cv2.morphologyEx(base, cv2.MORPH_BLACKHAT, k),
+        "opening": opening,
+        "closing": closing,
+        "boundary_extraction": boundary,
+        "fill_empty_regions": filled,
+        "medial_axis_transformation": skeleton
     }
 
     results = []
+
     for name, mask in operations.items():
+
         overlay = color.copy()
-        n, area = save_components(mask, overlay, output_dir, stem, f"morph_{name}")
+
+        n, area = save_components(
+            mask,
+            overlay,
+            output_dir,
+            stem,
+            f"morph_{name}"
+        )
+
         results.append((name, n, area))
+
     return results
 
 
